@@ -1,0 +1,14 @@
+*.o
+*.mod
+fft2d
+gmon.out
+*.pdf
+ramp/
+real/
+dyn/
+phase/
+final/
+trap.txt
+disorder.txt
+*.bin
+__pycache__/

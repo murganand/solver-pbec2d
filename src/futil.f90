@@ -1,0 +1,125 @@
+MODULE UTIL
+
+  INTERFACE SIMP
+    MODULE PROCEDURE SIMP_R, SIMP_C
+  END INTERFACE SIMP
+
+  INTERFACE DIFF
+    MODULE PROCEDURE DIFF_R, DIFF_C
+  END INTERFACE DIFF
+
+  INTERFACE INTEGRATE
+    MODULE PROCEDURE INTEGRATE2D
+  END INTERFACE
+
+CONTAINS
+
+PURE FUNCTION SIMP_R(F, DX) RESULT (VALUE)
+  IMPLICIT NONE
+  REAL (8), DIMENSION(1:), INTENT(IN) :: F
+  REAL (8), INTENT(IN) :: DX
+  REAL (8) :: VALUE
+
+  REAL (8) :: F1, F2
+  INTEGER :: I, N
+
+  N = SIZE(F)
+
+  F1 = F(2) + F(N-4) 
+  F2 = F(3) 
+  DO I = 4, N-6, 2
+     F1 = F1 + F(I)
+     F2 = F2 + F(I+1)
+  END DO
+  VALUE = DX*(F(1) + 4.0D0*F1 + 2.0D0*F2 + F(N-3))/3.0D0 + 3.0D0*DX*(F(N-3) + 3.0D0*(F(N-2)+F(N-1)) + F(N))/8.0D0
+END FUNCTION SIMP_R
+
+PURE FUNCTION SIMP_C(F, DX) RESULT (VALUE)
+  IMPLICIT NONE
+  COMPLEX (8), DIMENSION(1:), INTENT(IN) :: F
+  REAL (8), INTENT(IN) :: DX
+  COMPLEX (8) :: VALUE
+  COMPLEX (8) :: F1, F2
+  INTEGER :: I, N
+
+  N = SIZE(F) - 1
+  F1 = F(2) + F(N-4)  ! N EVEN 
+  F2 = F(3)
+  DO I = 4, N-6, 2
+     F1 = F1 + F(I)
+     F2 = F2 + F(I+1)
+  END DO
+  VALUE = DX*(F(1) + 4.0D0*F1 + 2.0D0*F2 + F(N-3))/3.0D0 + 3.0D0*DX*(F(N-3) + 3.0D0*(F(N-2)+F(N-1)) + F(N))/8.0D0
+END FUNCTION SIMP_C
+
+PURE FUNCTION DIFF_R(P,DX) RESULT (DP)
+! Computes the first derivative DP of P using
+! Richardsonextrapolation formula. The derivative at the  
+! boundaries are expanded in 5 point formula
+  IMPLICIT NONE
+  REAL (8), DIMENSION(1:), INTENT(IN) :: P
+  REAL (8), INTENT(IN) :: DX
+  REAL (8), DIMENSION(1:SIZE(P)) :: DP
+  INTEGER :: I, N
+
+  N = SIZE(P) 
+  DP(1) = (P(N-1)-8.0D0*P(2)-8.0D0*P(N)+P(3))/12.0D0*DX
+  DP(2) = (P(N)-8.0D0*P(1)+8.0D0*P(3)-P(4))/(12.0D0*DX)
+  FORALL(I=3:4)
+    DP(I) = (P(I-2)-8.0D0*P(I-1)+8.0D0*P(I+1)-P(I+2))/(12.0D0*DX)
+  END FORALL
+
+  FORALL(I=5:N-4)
+    DP(I) = (P(I-4)- 8.0D0*P(I-3)+ 28.0D0*P(I-2) - 56.0D0*P(I-1)+56.0D0*P(I+1)-28.0D0*P(I+2)+8.0D0*P(I+3)-P(I+4))/(70.0D0*DX)
+  END FORALL
+
+  FORALL(I=N-3:N-2)
+    DP(I) = (P(I-2)-8.0D0*P(I-1)+8.0D0*P(I+1)-P(I+2))/(12.0D0*DX)
+  END FORALL
+  DP(N-1) = (P(N-3)-8.0D0*P(N-2)-8.0D0*P(N)+P(1))/12.0D0*DX
+  DP(N) = (P(N-2)-8.0D0*P(N-1)+8.0D0*P(1)+P(2))/12.0D0*DX
+
+END FUNCTION DIFF_R
+
+PURE FUNCTION DIFF_C(P,DX) RESULT (DP)
+! Computes the first derivative DP of P using
+! Richardsonextrapolation formula. The derivative at the  
+! boundaries are expanded in 5 point formula
+  IMPLICIT NONE
+  COMPLEX (8), DIMENSION(1:), INTENT(IN) :: P
+  REAL (8), INTENT(IN) :: DX
+  COMPLEX (8), DIMENSION(1:SIZE(P)) :: DP
+  INTEGER :: I, N
+
+  N = SIZE(P) 
+  DP(1) = (P(N-1)-8.0D0*P(2)-8.0D0*P(N)+P(3))/12.0D0*DX
+  DP(2) = (P(N)-8.0D0*P(1)+8.0D0*P(3)-P(4))/(12.0D0*DX)
+  FORALL(I=3:4)
+    DP(I) = (P(I-2)-8.0D0*P(I-1)+8.0D0*P(I+1)-P(I+2))/(12.0D0*DX)
+  END FORALL
+
+  FORALL(I=5:N-4)
+    DP(I) = (P(I-4)- 8.0D0*P(I-3)+ 28.0D0*P(I-2) - 56.0D0*P(I-1)+56.0D0*P(I+1)-28.0D0*P(I+2)+8.0D0*P(I+3)-P(I+4))/(70.0D0*DX)
+  END FORALL
+
+  FORALL(I=N-3:N-2)
+    DP(I) = (P(I-2)-8.0D0*P(I-1)+8.0D0*P(I+1)-P(I+2))/(12.0D0*DX)
+  END FORALL
+  DP(N-1) = (P(N-3)-8.0D0*P(N-2)-8.0D0*P(N)+P(1))/12.0D0*DX
+  DP(N) = (P(N-2)-8.0D0*P(N-1)+8.0D0*P(1)+P(2))/12.0D0*DX
+END FUNCTION DIFF_C
+
+PURE FUNCTION INTEGRATE2D(U,DX,DY) RESULT(RES)
+  IMPLICIT NONE
+  REAL(8), DIMENSION(0:,0:), INTENT(IN) :: U
+  REAL(8), INTENT(IN) ::DX, DY
+  REAL(8) :: RES
+  REAL(8), DIMENSION(0:SIZE(U,1)-1) :: TMP1D
+  INTEGER :: I
+  FORALL (I= 0:SIZE(U,1)-1) TMP1D(I) = SIMP(U(I,:),DY)
+  RES = SIMP(TMP1D,DX)
+END FUNCTION INTEGRATE2D
+
+END MODULE UTIL
+
+
