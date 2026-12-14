@@ -1,15 +1,14 @@
 # ---- Fig. 2c----
 OPENMP_THREADS 32
-FFTW_THREADS 2
+# FFTW_THREADS <= 0 means: same as OPENMP_THREADS (needs threaded MKL/FFTW)
+FFTW_THREADS 0
 OPTION  1
 SWITCH_PUMP  1
-G1  1.0
-G12  0.5
 NX 512
 NY 512
 DX 0.5
 DY 0.5
-# time step
+# time step (scheme is 2nd order in DT; see README for the accuracy test)
 DT 2.5D-3
 T_RAMP 70
 T_RUN 2000
@@ -32,3 +31,11 @@ DEL_X 1.78
 GAM_C 0.02
 GAM_X 0.02
 ABSORB_BORDER 1
+# pump coupling sqrt(gamma_C/2): 1 = local gamma_C(r) (original behaviour), 0 = bulk GAM_C
+PUMP_LOCAL_GAMMA 1
+# output: SNAP_FORMAT 0 = ASCII density+phase (<=999 snaps), 1 = binary complex psi_C
+SNAP_FORMAT 0
+# time-series output interval (dimensionless time)
+TS_EVERY 0.5
+# optional: read disorder from a binary file written by an earlier run (disorder.bin)
+#W_FILE disorder.bin

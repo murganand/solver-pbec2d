@@ -1,820 +1,528 @@
-!Fortran program for open-driven system coupled with reservoir of exciton
+!==========================================================================================
+!  Driven-dissipative coupled photon-exciton Gross-Pitaevskii solver in 2D
+!  (counterpropagating coherent pumps, Gaussian-correlated photonic disorder).
+!
+!  Dimensionless model (units: energy hbar*Omega'/2, time tau0' = 2/Omega', length l_C'):
+!
+!    i dpsi_C/dt = ( Delta_C - lap + W(r) - i gamma_C(r)/2 ) psi_C
+!                  + i sqrt(gamma_C/2) f(t) F_inc(r) - 2 psi_X
+!    i dpsi_X/dt = ( Delta_X + |psi_X|^2 - i gamma_X/2 ) psi_X - 2 psi_C
+!
+!  with Delta_{C,X} = omega_{C,X} - omega_p. Note the sign: +Delta_C here, so that for
+!  omega_C = omega_X the pump sits Delta above the lower polariton when Delta_C = 2 - Delta.
+!  gamma_C(r) is increased near the box edges (absorbing border). The pump coupling uses
+!  sqrt(gamma_C(r)/2) with the local gamma_C(r) by default (PUMP_LOCAL_GAMMA 1, as in the
+!  original code); PUMP_LOCAL_GAMMA 0 uses the bulk GAM_C. The two differ wherever the pump
+!  overlaps the absorbing border.
+!
+!  Time stepping: symmetric (Strang) splitting, second order in DT:
+!      D(DT/2) R(DT/2) K(DT) R(DT/2) D(DT/2)
+!    D : local diagonal part, solved exactly
+!          photon : affine ODE dpsi/dt = -a psi + b, a = gamma_C(r)/2 + i(Delta_C + W(r)),
+!                   b = sqrt(gamma_C/2) f(t) F_inc(r)   (f frozen at the step midpoint)
+!          exciton: decay + detuning + Kerr, exact: n(t) = n0 exp(-gamma_X t)
+!    R : Rabi rotation (exact 2x2)
+!    K : kinetic term of the photon, exact in Fourier space
+!
+!  Standard: ISO Fortran 2008 + OpenMP + FFTW3 Fortran 2003 interface (FFTW or MKL).
+!==========================================================================================
 MODULE FFTW3
    USE, INTRINSIC :: ISO_C_BINDING
+   IMPLICIT NONE
    INCLUDE 'fftw3.f03'
-END MODULE
+END MODULE FFTW3
 
 MODULE COMM_DATA
-   REAL(8), PARAMETER :: PI = 4.0D0*ATAN(1.0D0)
-   REAL(8), PARAMETER :: TWO_PI = 2.0D0*PI
-   REAL(8), PARAMETER :: FOUR_PI = 4.0D0*PI
-   COMPLEX(8), PARAMETER :: CI = (0.0D0, 1.0D0)
-   INTEGER :: N_ITER, N_STP, INTERACTION, IISTORE, SNAP
-   INTEGER :: N_DIAG
-   INTEGER :: OPENMP_THREADS, FFTW_THREADS
-   INTEGER :: NX, NY
-   INTEGER :: NX2, NY2
-   REAL(8) :: DX, DY, DT
-   REAL(8) :: T_RAMP, T_RUN
-   REAL(8) ::  LX, LY
-   COMPLEX(8) :: CDT
+   USE, INTRINSIC :: ISO_FORTRAN_ENV, ONLY: DP => REAL64
+   IMPLICIT NONE
+   REAL(DP), PARAMETER :: PI = 4.0_DP*ATAN(1.0_DP)
+   REAL(DP), PARAMETER :: TWO_PI = 2.0_DP*PI
+   COMPLEX(DP), PARAMETER :: CI = (0.0_DP, 1.0_DP)
+   INTEGER :: N_ITER, SNAP, TS_STRIDE
+   INTEGER :: OPENMP_THREADS = 1, FFTW_THREADS = 0
+   INTEGER :: NX, NY, NX2, NY2
+   REAL(DP) :: DX, DY, DT
+   REAL(DP) :: T_RAMP, T_RUN, TS_EVERY = 0.5_DP
+   REAL(DP) :: LX, LY
 END MODULE COMM_DATA
 
 MODULE ODGPE_DATA
-   USE COMM_DATA, ONLY: NX, NY
-   ! SWITCH_PUMP =1 for ramping the pump
-   ! SWITCH_PUMP =0 for constant pump from t=0
-   INTEGER :: SWITCH_PUMP, OPTION, ABSORB_BORDER
+   USE COMM_DATA, ONLY: DP
+   IMPLICIT NONE
+   ! SWITCH_PUMP = 1: ramp f(t) = 1 - exp(-t/T_RAMP); 0: constant pump from t = 0
+   INTEGER :: SWITCH_PUMP = 1, OPTION = 1, ABSORB_BORDER = 1
    INTEGER :: SEED = 0
-   REAL(8), PARAMETER :: TOL = 1.0D-6
-   REAL(8) :: DEL_C, DEL_X
-   REAL(8) :: GAM_C, GAM_X
-   REAL(8) :: SIGMA_W, W0
-   REAL(8) :: SIGMA_X, SIGMA_Y, SIGMA_C, D_SHIFT, FINC0, KP
-   REAL(8), DIMENSION(:), ALLOCATABLE :: X, X2
-   REAL(8), DIMENSION(:), ALLOCATABLE :: Y, Y2
-   COMPLEX(8), DIMENSION(:, :), ALLOCATABLE, TARGET :: CPC, CPX, CP_OLD, CPC_F, CPX_F, P, P2, DP2
-   COMPLEX(8), DIMENSION(:, :), ALLOCATABLE, TARGET :: CP_TMP, CPF_TMP
-   COMPLEX(8), DIMENSION(:, :), ALLOCATABLE :: DPXX, DPCX, DPXY, DPCY
-   REAL(8), DIMENSION(:, :), ALLOCATABLE:: W
-   REAL(8), DIMENSION(:, :), ALLOCATABLE :: PUMP, GAMC
-   COMPLEX(8), DIMENSION(:, :), ALLOCATABLE :: FINC, FINC_R
-   REAL(8), DIMENSION(:), ALLOCATABLE :: KX, KX2
-   REAL(8), DIMENSION(:), ALLOCATABLE :: KY, KY2
-   REAL(8) :: G, R
+   ! SNAP_FORMAT = 0: legacy ASCII density/phase files; 1: binary complex psi_C (stream)
+   INTEGER :: SNAP_FORMAT = 0
+   INTEGER :: PUMP_LOCAL_GAMMA = 1
    INTEGER, PARAMETER :: SUPER_POW = 20
+   REAL(DP) :: DEL_C, DEL_X, GAM_C, GAM_X
+   REAL(DP) :: SIGMA_W, W0
+   REAL(DP) :: SIGMA_X, SIGMA_Y, SIGMA_C, D_SHIFT, FINC0, KP
+   CHARACTER(LEN=256) :: W_FILE = ''
+   REAL(DP), DIMENSION(:), ALLOCATABLE :: X, Y, KX2, KY2
+   REAL(DP), DIMENSION(:, :), ALLOCATABLE :: W, GAMC
+   COMPLEX(DP), DIMENSION(:, :), ALLOCATABLE, TARGET :: CPC, CPX, CPC_F, CP_TMP, CPF_TMP
+   COMPLEX(DP), DIMENSION(:, :), ALLOCATABLE :: FINC
+   ! precomputed propagators
+   COMPLEX(DP), DIMENSION(:, :), ALLOCATABLE :: EAC     ! exp(-a DT/2)
+   COMPLEX(DP), DIMENSION(:, :), ALLOCATABLE :: DRV     ! sqrt(GAM_C/2) F (1-exp(-a DT/2))/a
+   COMPLEX(DP), DIMENSION(:, :), ALLOCATABLE :: EKIN    ! exp(-i k^2 DT)/(NX NY)
+   REAL(DP) :: AMPX, FACNX
+   COMPLEX(DP) :: PHX
+   REAL(DP) :: RCOS, RSIN
 END MODULE ODGPE_DATA
 
 MODULE FFTW_DATA
-   USE COMM_DATA, ONLY: NX, NY
-   USE ISO_C_BINDING
+   USE, INTRINSIC :: ISO_C_BINDING
+   IMPLICIT NONE
    TYPE(C_PTR) :: PLANFXY, PLANBXY
-   INTEGER(C_INT) :: THREADS_INIT
 END MODULE FFTW_DATA
 
 !##########################################################################################
-!                     Main Program for Open-driven dissipative system
+MODULE ODGPE_ROUTINES
+   USE COMM_DATA
+   USE ODGPE_DATA
+   USE FFTW3
+   USE FFTW_DATA
+   IMPLICIT NONE
+CONTAINS
+
+   SUBROUTINE READ_CONFIG(FNAME)
+      CHARACTER(LEN=*), INTENT(IN) :: FNAME
+      INTEGER :: U, IOS
+      CHARACTER(LEN=256) :: LINE, VAL
+      CHARACTER(LEN=64) :: KEY
+      OPEN (NEWUNIT=U, FILE=FNAME, STATUS='OLD', ACTION='READ', IOSTAT=IOS)
+      IF (IOS /= 0) ERROR STOP "Error: couldn't open config.txt"
+      DO
+         READ (U, '(A)', IOSTAT=IOS) LINE
+         IF (IOS /= 0) EXIT
+         LINE = ADJUSTL(LINE)
+         IF (LEN_TRIM(LINE) == 0) CYCLE
+         IF (LINE(1:1) == '#') CYCLE
+         READ (LINE, *, IOSTAT=IOS) KEY, VAL
+         IF (IOS /= 0) THEN
+            WRITE (*, '(2A)') 'Warning: ignoring config line: ', TRIM(LINE)
+            CYCLE
+         END IF
+         SELECT CASE (TRIM(KEY))
+         CASE ('OPTION'); READ (VAL, *) OPTION
+         CASE ('SWITCH_PUMP'); READ (VAL, *) SWITCH_PUMP
+         CASE ('OPENMP_THREADS'); READ (VAL, *) OPENMP_THREADS
+         CASE ('FFTW_THREADS'); READ (VAL, *) FFTW_THREADS
+         CASE ('NX'); READ (VAL, *) NX
+         CASE ('NY'); READ (VAL, *) NY
+         CASE ('DX'); READ (VAL, *) DX
+         CASE ('DY'); READ (VAL, *) DY
+         CASE ('DT'); READ (VAL, *) DT
+         CASE ('T_RAMP'); READ (VAL, *) T_RAMP
+         CASE ('T_RUN'); READ (VAL, *) T_RUN
+         CASE ('SNAP'); READ (VAL, *) SNAP
+         CASE ('SNAP_FORMAT'); READ (VAL, *) SNAP_FORMAT
+         CASE ('TS_EVERY'); READ (VAL, *) TS_EVERY
+         CASE ('SIGMA_W'); READ (VAL, *) SIGMA_W
+         CASE ('W0'); READ (VAL, *) W0
+         CASE ('SEED'); READ (VAL, *) SEED
+         CASE ('W_FILE'); W_FILE = VAL
+         CASE ('SIGMA_X'); READ (VAL, *) SIGMA_X
+         CASE ('SIGMA_Y'); READ (VAL, *) SIGMA_Y
+         CASE ('SIGMA_C'); READ (VAL, *) SIGMA_C
+         CASE ('D_SHIFT'); READ (VAL, *) D_SHIFT
+         CASE ('FINC0'); READ (VAL, *) FINC0
+         CASE ('KP'); READ (VAL, *) KP
+         CASE ('DEL_C'); READ (VAL, *) DEL_C
+         CASE ('DEL_X'); READ (VAL, *) DEL_X
+         CASE ('GAM_C'); READ (VAL, *) GAM_C
+         CASE ('GAM_X'); READ (VAL, *) GAM_X
+         CASE ('ABSORB_BORDER'); READ (VAL, *) ABSORB_BORDER
+         CASE ('PUMP_LOCAL_GAMMA'); READ (VAL, *) PUMP_LOCAL_GAMMA
+         CASE DEFAULT
+            WRITE (*, '(3A)') 'Warning: unknown config key "', TRIM(KEY), '" ignored'
+         END SELECT
+      END DO
+      CLOSE (U)
+   END SUBROUTINE READ_CONFIG
+
+   SUBROUTINE ALLOCATE_VARIABLES()
+      ALLOCATE (X(NX), Y(NY), KX2(NX), KY2(NY))
+      ALLOCATE (W(NX, NY), GAMC(NX, NY))
+      ALLOCATE (CPC(NX, NY), CPX(NX, NY), CPC_F(NX, NY), CP_TMP(NX, NY), CPF_TMP(NX, NY))
+      ALLOCATE (FINC(NX, NY), EAC(NX, NY), DRV(NX, NY), EKIN(NX, NY))
+   END SUBROUTINE ALLOCATE_VARIABLES
+
+   SUBROUTINE FREE_VARIABLES()
+      DEALLOCATE (X, Y, KX2, KY2, W, GAMC, CPC, CPX, CPC_F, CP_TMP, CPF_TMP)
+      DEALLOCATE (FINC, EAC, DRV, EKIN)
+   END SUBROUTINE FREE_VARIABLES
+
+   SUBROUTINE INITIALIZE()
+      INTEGER :: I
+      REAL(DP) :: KX, KY
+      DO I = 1, NX
+         KX = REAL(MERGE(I - 1, I - 1 - NX, I <= NX2), DP)*TWO_PI/LX
+         KX2(I) = KX*KX
+         X(I) = -0.5_DP*LX + REAL(I - 1, DP)*DX
+      END DO
+      DO I = 1, NY
+         KY = REAL(MERGE(I - 1, I - 1 - NY, I <= NY2), DP)*TWO_PI/LY
+         KY2(I) = KY*KY
+         Y(I) = -0.5_DP*LY + REAL(I - 1, DP)*DY
+      END DO
+      CPC = (0.0_DP, 0.0_DP)
+      CPX = (0.0_DP, 0.0_DP)
+   END SUBROUTINE INITIALIZE
+
+   SUBROUTINE FFT(CP, CP_F)
+      COMPLEX(DP), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP
+      COMPLEX(DP), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP_F
+      CALL FFTW_EXECUTE_DFT(PLANFXY, CP, CP_F)
+   END SUBROUTINE FFT
+
+   ! Unnormalised backward transform; callers fold 1/(NX NY) in where needed.
+   SUBROUTINE BFT(CP_F, CP)
+      COMPLEX(DP), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP_F
+      COMPLEX(DP), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP
+      CALL FFTW_EXECUTE_DFT(PLANBXY, CP_F, CP)
+   END SUBROUTINE BFT
+
+   ! Gaussian random field: <W(r1) W(r2)> = W0^2 exp(-|r1-r2|^2/(4 SIGMA_W^2)) in the
+   ! continuum. Note: if SIGMA_W < DX the grid truncates the spectrum (see README).
+   SUBROUTINE DISORDER()
+      INTEGER :: I, J, NSEED, U, IOS
+      INTEGER, ALLOCATABLE :: SEEDARR(:)
+      REAL(DP) :: U1, U2, Z, W_MEAN, W_STD
+      LOGICAL :: HAVE_FILE
+
+      HAVE_FILE = .FALSE.
+      IF (LEN_TRIM(W_FILE) > 0) INQUIRE (FILE=TRIM(W_FILE), EXIST=HAVE_FILE)
+      IF (HAVE_FILE) THEN
+         OPEN (NEWUNIT=U, FILE=TRIM(W_FILE), ACCESS='STREAM', FORM='UNFORMATTED', &
+               STATUS='OLD', ACTION='READ', IOSTAT=IOS)
+         IF (IOS /= 0) ERROR STOP 'Error: cannot open W_FILE'
+         READ (U, IOSTAT=IOS) W
+         IF (IOS /= 0) ERROR STOP 'Error: W_FILE size does not match NX*NY'
+         CLOSE (U)
+         WRITE (*, '(2A)') 'Disorder read from ', TRIM(W_FILE)
+         RETURN
+      END IF
+
+      IF (SEED > 0) THEN
+         CALL RANDOM_SEED(SIZE=NSEED)
+         ALLOCATE (SEEDARR(NSEED))
+         DO I = 1, NSEED
+            SEEDARR(I) = SEED + 37*(I - 1)
+         END DO
+         CALL RANDOM_SEED(PUT=SEEDARR)
+         DEALLOCATE (SEEDARR)
+      ELSE
+         CALL RANDOM_SEED()
+      END IF
+
+      DO J = 1, NY
+         DO I = 1, NX
+            CALL RANDOM_NUMBER(U1)
+            CALL RANDOM_NUMBER(U2)
+            Z = SQRT(-2.0_DP*LOG(MAX(U1, TINY(1.0_DP))))*COS(TWO_PI*U2)   ! Box-Muller
+            CP_TMP(I, J) = CMPLX(Z, 0.0_DP, KIND=DP)
+         END DO
+      END DO
+      CALL FFT(CP_TMP, CPF_TMP)
+      !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I, J)
+      DO J = 1, NY
+         DO I = 1, NX
+            CPF_TMP(I, J) = CPF_TMP(I, J)*EXP(-0.5_DP*SIGMA_W**2*(KX2(I) + KY2(J)))
+         END DO
+      END DO
+      !$OMP END PARALLEL DO
+      CALL BFT(CPF_TMP, CP_TMP)
+      W = REAL(CP_TMP, KIND=DP)
+      W_MEAN = SUM(W)/REAL(NX, DP)/REAL(NY, DP)
+      W = W - W_MEAN
+      W_STD = SQRT(SUM(W**2)/REAL(NX, DP)/REAL(NY, DP))
+      IF (W_STD > 0.0_DP) W = W*(W0/W_STD)
+   END SUBROUTINE DISORDER
+
+   !  F_inc(r) = F0 [ P(x+d,y) e^{+i kp x} H(-(x+d)) + P(x-d,y) e^{-i kp x} H(x-d) ]
+   !  P(x,y)   = exp(-x^2/2sx^2 - y^2/2sy^2) - exp(-|x|^3/(2 sc^2) - y^2/2sy^2)
+   !  Each beam is kept only on its outer side (Heaviside H). The cubic cut uses sc^2
+   !  (not sc^3 as printed in PRB 114, 144501 Eq. B1): with sc = 40, sx = 25, d = 7.5
+   !  this gives the 57 l0 peak-to-peak lobe spacing quoted there. FINC0 = max |F_inc|.
+   SUBROUTINE FINC_PUMP()
+      INTEGER :: I, J
+      REAL(DP) :: XP, XM, PMAX
+      COMPLEX(DP) :: FLOC
+      DO J = 1, NY
+         DO I = 1, NX
+            XP = X(I) + D_SHIFT
+            XM = X(I) - D_SHIFT
+            FLOC = (0.0_DP, 0.0_DP)
+            IF (XP < 0.0_DP) FLOC = FLOC + PROFILE(XP, Y(J))*EXP(CI*KP*X(I))    ! left beam, +x
+            IF (XM >= 0.0_DP) FLOC = FLOC + PROFILE(XM, Y(J))*EXP(-CI*KP*X(I))  ! right beam, -x
+            FINC(I, J) = FLOC
+         END DO
+      END DO
+      PMAX = MAXVAL(ABS(FINC))
+      IF (PMAX > 0.0_DP) FINC = (FINC/PMAX)*FINC0
+   END SUBROUTINE FINC_PUMP
+
+   PURE FUNCTION PROFILE(XX, YY) RESULT(P)
+      REAL(DP), INTENT(IN) :: XX, YY
+      REAL(DP) :: P
+      P = EXP(-0.5_DP*XX**2/SIGMA_X**2 - 0.5_DP*YY**2/SIGMA_Y**2) &
+          - EXP(-0.5_DP*ABS(XX)**3/SIGMA_C**2 - 0.5_DP*YY**2/SIGMA_Y**2)
+   END FUNCTION PROFILE
+
+   SUBROUTINE SETUP_ABSORB()
+      INTEGER :: I, J
+      REAL(DP) :: S, MEANV
+      GAMC = GAM_C
+      IF (ABSORB_BORDER /= 1) RETURN
+      S = 0.0_DP
+      DO J = 1, NY
+         DO I = 1, NX
+            S = S + X(I)**SUPER_POW + Y(J)**SUPER_POW
+         END DO
+      END DO
+      MEANV = S/REAL(NX, DP)/REAL(NY, DP)
+      DO J = 1, NY
+         DO I = 1, NX
+            GAMC(I, J) = GAM_C*EXP((X(I)**SUPER_POW + Y(J)**SUPER_POW)/MEANV)
+         END DO
+      END DO
+   END SUBROUTINE SETUP_ABSORB
+
+   ! Precompute all step-independent factors for the splitting with step DT.
+   SUBROUTINE SETUP_PROPAGATORS()
+      INTEGER :: I, J
+      REAL(DP) :: H
+      COMPLEX(DP) :: A
+      H = 0.5_DP*DT
+      !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I, J, A)
+      DO J = 1, NY
+         DO I = 1, NX
+            A = CMPLX(0.5_DP*GAMC(I, J), DEL_C + W(I, J), KIND=DP)
+            EAC(I, J) = EXP(-A*H)
+            DRV(I, J) = SQRT(0.5_DP*MERGE(GAMC(I, J), GAM_C, PUMP_LOCAL_GAMMA == 1)) &
+                        *FINC(I, J)*(1.0_DP - EAC(I, J))/A
+            EKIN(I, J) = EXP(-CI*DT*(KX2(I) + KY2(J)))/(REAL(NX, DP)*REAL(NY, DP))
+         END DO
+      END DO
+      !$OMP END PARALLEL DO
+      AMPX = EXP(-0.5_DP*GAM_X*H)
+      PHX = EXP(-CI*DEL_X*H)
+      IF (GAM_X > 0.0_DP) THEN
+         FACNX = (1.0_DP - EXP(-GAM_X*H))/GAM_X
+      ELSE
+         FACNX = H
+      END IF
+      RCOS = COS(2.0_DP*H)
+      RSIN = SIN(2.0_DP*H)
+   END SUBROUTINE SETUP_PROPAGATORS
+
+   ! D(DT/2): exact local diagonal evolution of both fields.
+   SUBROUTINE STEP_D(RAMP)
+      REAL(DP), INTENT(IN) :: RAMP
+      INTEGER :: I, J
+      REAL(DP) :: N0
+      !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I, J, N0)
+      DO J = 1, NY
+         DO I = 1, NX
+            CPC(I, J) = EAC(I, J)*CPC(I, J) + RAMP*DRV(I, J)
+            N0 = REAL(CPX(I, J))**2 + AIMAG(CPX(I, J))**2
+            CPX(I, J) = AMPX*PHX*CPX(I, J)*EXP(-CI*N0*FACNX)
+         END DO
+      END DO
+      !$OMP END PARALLEL DO
+   END SUBROUTINE STEP_D
+
+   ! R(DT/2): i d/dt (C, X) = -2 (X, C)  =>  exact rotation.
+   SUBROUTINE STEP_R()
+      INTEGER :: I, J
+      COMPLEX(DP) :: C0, X0
+      !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I, J, C0, X0)
+      DO J = 1, NY
+         DO I = 1, NX
+            C0 = CPC(I, J)
+            X0 = CPX(I, J)
+            CPC(I, J) = RCOS*C0 + CI*RSIN*X0
+            CPX(I, J) = RCOS*X0 + CI*RSIN*C0
+         END DO
+      END DO
+      !$OMP END PARALLEL DO
+   END SUBROUTINE STEP_R
+
+   ! K(DT): photon kinetic term in Fourier space (normalisation folded into EKIN).
+   SUBROUTINE STEP_K()
+      INTEGER :: I, J
+      CALL FFT(CPC, CPC_F)
+      !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I, J)
+      DO J = 1, NY
+         DO I = 1, NX
+            CPC_F(I, J) = CPC_F(I, J)*EKIN(I, J)
+         END DO
+      END DO
+      !$OMP END PARALLEL DO
+      CALL BFT(CPC_F, CPC)
+   END SUBROUTINE STEP_K
+
+   SUBROUTINE WRITE_ASCII(FNAME, U2)
+      CHARACTER(LEN=*), INTENT(IN) :: FNAME
+      REAL(DP), DIMENSION(:, :), INTENT(IN) :: U2
+      INTEGER :: U, I
+      OPEN (NEWUNIT=U, FILE=FNAME, STATUS='REPLACE', ACTION='WRITE')
+      DO I = 1, NX
+         WRITE (U, '(*(ES17.8E3))') U2(I, :)
+      END DO
+      CLOSE (U)
+   END SUBROUTINE WRITE_ASCII
+
+   SUBROUTINE WRITE_BINARY(FNAME, CP)
+      CHARACTER(LEN=*), INTENT(IN) :: FNAME
+      COMPLEX(DP), DIMENSION(:, :), INTENT(IN) :: CP
+      INTEGER :: U
+      OPEN (NEWUNIT=U, FILE=FNAME, ACCESS='STREAM', FORM='UNFORMATTED', STATUS='REPLACE', &
+            ACTION='WRITE')
+      WRITE (U) CP
+      CLOSE (U)
+   END SUBROUTINE WRITE_BINARY
+
+   SUBROUTINE WRITE_SNAPSHOT(ISNAP)
+      INTEGER, INTENT(IN) :: ISNAP
+      CHARACTER(LEN=64) :: FN
+      IF (SNAP_FORMAT == 1) THEN
+         WRITE (FN, '(A,I4.4,A)') 'dyn/psiC-', ISNAP, '.bin'
+         CALL WRITE_BINARY(TRIM(FN), CPC)
+      ELSE
+         WRITE (FN, '(A,I3.3,A)') 'dyn/re2d-dyn-', ISNAP, '.txt'
+         CALL WRITE_ASCII(TRIM(FN), ABS(CPC)**2)
+         WRITE (FN, '(A,I3.3,A)') 'phase/re2d-phase-', ISNAP, '.txt'
+         CALL WRITE_ASCII(TRIM(FN), ATAN2(AIMAG(CPC), REAL(CPC)))
+      END IF
+   END SUBROUTINE WRITE_SNAPSHOT
+
+   SUBROUTINE WRITE_TIMESERIES(U, T)
+      INTEGER, INTENT(IN) :: U
+      REAL(DP), INTENT(IN) :: T
+      REAL(DP) :: NC, NXX
+      NC = SUM(ABS(CPC)**2)*DX*DY
+      NXX = SUM(ABS(CPX)**2)*DX*DY
+      WRITE (U, '(F12.4,4ES18.9E3)') T, NC, NXX, ABS(CPC(NX2 + 1, NY2 + 1))**2, &
+         ABS(CPX(NX2 + 1, NY2 + 1))**2
+   END SUBROUTINE WRITE_TIMESERIES
+
+END MODULE ODGPE_ROUTINES
+
 !##########################################################################################
 PROGRAM ODGPE2D
    USE COMM_DATA
    USE ODGPE_DATA
    USE FFTW3
-   USE OMP_LIB
    USE FFTW_DATA
-   USE, INTRINSIC :: ISO_C_BINDING
+   USE ODGPE_ROUTINES
+   !$ USE OMP_LIB
    IMPLICIT NONE
-   !######################################################################################
-   INTERFACE
-      SUBROUTINE ALLOCATE_VARIABLES()
-         IMPLICIT NONE
-      END SUBROUTINE ALLOCATE_VARIABLES
+   INTEGER :: II, SNAP_STRIDE, NO_SNAP, ULOG, UTS
+   INTEGER(C_INT) :: IRET
+   INTEGER :: C0, C1, CRATE
+   REAL(DP) :: TI, RAMP
 
-      SUBROUTINE FREE_VARIABLES()
-         IMPLICIT NONE
-      END SUBROUTINE FREE_VARIABLES
+   CALL SYSTEM_CLOCK(C0, CRATE)
+   CALL READ_CONFIG('config.txt')
 
-      SUBROUTINE INITIALIZE(CPC, CPX)
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT) :: CPC
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT) :: CPX
-      END SUBROUTINE INITIALIZE
-
-      SUBROUTINE TRAP(W)
-         IMPLICIT NONE
-         REAL(8), DIMENSION(:, :), INTENT(INOUT) :: W
-      END SUBROUTINE TRAP
-
-      SUBROUTINE EODE(CPC, CPX, FINC, W, DT, RAMP)
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT) :: CPC, CPX, FINC
-         REAL(8), DIMENSION(:, :), INTENT(INOUT) :: W
-         REAL(8), INTENT(IN) :: DT, RAMP
-      END SUBROUTINE EODE
-
-      SUBROUTINE KE(CPC, DT)
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT) :: CPC
-         REAL(8), INTENT(IN) :: DT
-      END SUBROUTINE KE
-
-      SUBROUTINE RAD(CP, RMS)
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(IN) :: CP
-         REAL(8), INTENT(OUT) :: RMS
-      END SUBROUTINE RAD
-
-      SUBROUTINE NORMC(CP, NORM)
-         USE COMM_DATA
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(IN) :: CP
-         REAL(8), INTENT(OUT) :: NORM
-      END SUBROUTINE NORMC
-
-      SUBROUTINE FFT(CP, CP_F)
-         USE ODGPE_DATA, ONLY: NX, NY
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP
-         COMPLEX(8), DIMENSION(:, :), INTENT(OUT), TARGET, CONTIGUOUS :: CP_F
-      END SUBROUTINE FFT
-
-      SUBROUTINE BFT(CP_F, CP)
-         USE ODGPE_DATA, ONLY: NX, NY
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP_F
-         COMPLEX(8), DIMENSION(:, :), INTENT(OUT), TARGET, CONTIGUOUS :: CP
-      END SUBROUTINE BFT
-
-      SUBROUTINE WRITE_DENSITY(FUNIT, U2)
-         IMPLICIT NONE
-         INTEGER, INTENT(IN) :: FUNIT
-         REAL(8), DIMENSION(:, :), INTENT(IN) :: U2
-      END SUBROUTINE WRITE_DENSITY
-
-      SUBROUTINE WAVE_FUNCTION(FUNIT, U)
-         IMPLICIT NONE
-         INTEGER, INTENT(IN) :: FUNIT
-         COMPLEX(8), DIMENSION(:, :), INTENT(IN) :: U
-      END SUBROUTINE WAVE_FUNCTION
-
-      SUBROUTINE FINC_PUMP(X, Y, FINC)
-         IMPLICIT NONE
-         REAL(8), DIMENSION(:), INTENT(IN) :: X, Y
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT) :: FINC
-      END SUBROUTINE FINC_PUMP
-
-      SUBROUTINE SETUP_ABSORB()
-         IMPLICIT NONE
-      END SUBROUTINE SETUP_ABSORB
-
-   END INTERFACE
-   !######################################################################################
-   INTEGER :: II, SNAP_STRIDE, NO_SNAP
-   INTEGER :: UNIT_NUM, IOS
-   REAL(8) :: START, FINISH
-   REAL(8), DIMENSION(:, :), ALLOCATABLE :: CPC2
-   REAL(8) :: RMS, T1, T2
-   REAL(8) :: NORM
-   REAL(8) ::  T, TI, DT2, RAMP
-   CHARACTER(LEN=256) :: ITERNAME, ITERPHASE
-   CHARACTER(LEN=256) :: LINE
-   CHARACTER(LEN=64) :: KEY, VAL
-   INTEGER :: START_CLOCK, STOP_CLOCK, CLOCK_RATE, CLOCK_MAX
-   REAL(KIND(0.0D0)) :: START_D, END_D
-
-!$ START = OMP_GET_WTIME()
-   CALL SYSTEM_CLOCK(START_CLOCK, CLOCK_RATE)
-   CALL CPU_TIME(T1)
-   OPEN (NEWUNIT=UNIT_NUM, FILE='config.txt', STATUS='OLD', ACTION='READ', IOSTAT=IOS)
-   IF (IOS /= 0) THEN
-      PRINT *, "Error: Couldn't open the config file"
-      STOP
-   END IF
-
-   DO
-      READ (UNIT_NUM, '(A)', IOSTAT=IOS) LINE
-      IF (IOS /= 0) EXIT
-      IF (LEN_TRIM(LINE) == 0) CYCLE
-      IF (LINE(1:1) == "#") CYCLE
-
-      READ (LINE, *, IOSTAT=IOS) KEY, VAL
-      IF (IOS /= 0) CYCLE
-
-      SELECT CASE (TRIM(KEY))
-      CASE ('OPTION')
-         READ (VAL, *) OPTION
-      CASE ('SWITCH_PUMP')
-         READ (VAL, *) SWITCH_PUMP
-      CASE ('OPENMP_THREADS')
-         READ (VAL, *) OPENMP_THREADS
-      CASE ('FFTW_THREADS')
-         READ (VAL, *) FFTW_THREADS
-      CASE ('N_STP')
-         READ (VAL, *) N_STP
-      CASE ('NX')
-         READ (VAL, *) NX
-      CASE ('NY')
-         READ (VAL, *) NY
-      CASE ('DX')
-         READ (VAL, *) DX
-      CASE ('DY')
-         READ (VAL, *) DY
-      CASE ('DT')
-         READ (VAL, *) DT
-      CASE ('SIGMA_W')
-         READ (VAL, *) SIGMA_W
-      CASE ('DEL_C')
-         READ (VAL, *) DEL_C
-      CASE ('DEL_X')
-         READ (VAL, *) DEL_X
-      CASE ('W0')
-         READ (VAL, *) W0
-      CASE ('T_RAMP')
-         READ (VAL, *) T_RAMP
-      CASE ('T_RUN')
-         READ (VAL, *) T_RUN
-      CASE ('IISTORE')
-         READ (VAL, *) IISTORE
-      CASE ('SNAP')
-         READ (VAL, *) SNAP
-      CASE ('SIGMA_X')
-         READ (VAL, *) SIGMA_X
-      CASE ('SIGMA_Y')
-         READ (VAL, *) SIGMA_Y
-      CASE ('SIGMA_C')
-         READ (VAL, *) SIGMA_C
-      CASE ('D_SHIFT')
-         READ (VAL, *) D_SHIFT
-      CASE ('FINC0')
-         READ (VAL, *) FINC0
-      CASE ('KP')
-         READ (VAL, *) KP
-      CASE ('GAM_C')
-         READ (VAL, *) GAM_C
-      CASE ('GAM_X')
-         READ (VAL, *) GAM_X
-      CASE ('ABSORB_BORDER')
-         READ (VAL, *) ABSORB_BORDER
-      CASE ('SEED')
-         READ (VAL, *) SEED
-      END SELECT
-   END DO
-   CLOSE (UNIT_NUM)
-   G = 0.0D0
-
+   IF (MOD(NX, 2) /= 0 .OR. MOD(NY, 2) /= 0) ERROR STOP 'NX and NY must be even'
    NX2 = NX/2
    NY2 = NY/2
    LX = NX*DX
    LY = NY*DY
-   N_STP = NINT(T_RAMP/DT)
    N_ITER = NINT(T_RUN/DT)
-   SNAP_STRIDE = MAX(1, N_ITER/SNAP)
+   SNAP_STRIDE = MAX(1, N_ITER/MAX(1, SNAP))
+   TS_STRIDE = MAX(1, NINT(TS_EVERY/DT))
+   IF (SNAP_FORMAT == 0 .AND. N_ITER/SNAP_STRIDE > 999) &
+      ERROR STOP 'More than 999 ASCII snapshots: reduce SNAP or use SNAP_FORMAT 1'
+   IF (FFTW_THREADS <= 0) FFTW_THREADS = MAX(1, OPENMP_THREADS)
 
-   IF (FFTW_THREADS <= 0) THEN
-      IF (OPENMP_THREADS > 0) THEN
-         FFTW_THREADS = OPENMP_THREADS
-      ELSE
-         FFTW_THREADS = 1
-      END IF
-   END IF
-
-   CALL EXECUTE_COMMAND_LINE('mkdir -p ramp real dyn phase final')
+   CALL EXECUTE_COMMAND_LINE('mkdir -p dyn phase final')
+   !$ CALL OMP_SET_NUM_THREADS(OPENMP_THREADS)
    CALL ALLOCATE_VARIABLES()
-   ALLOCATE (CPC2(1:NX, 1:NY))
-   CPC2 = 0.0D0
 
-   CDT = DT
-   SELECT CASE (SWITCH_PUMP)
-   CASE (1)
-      OPEN (1, FILE='ramp/ramp_output.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-      WRITE (1, *) '====================ramping time propagation==================='
-      OPEN (2, FILE='ramp/ramp_rms.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CASE DEFAULT
-      OPEN (1, FILE='real/real_output.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-      WRITE (1, *) '====================real time propagation========================'
-      OPEN (2, FILE='real/real_rms.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   END SELECT
-
-   WRITE (1, *)
-   WRITE (1, 1007) NX, NY
-   WRITE (1, 1008) N_ITER, N_STP
-   WRITE (1, 1009) DX, DY
-   WRITE (1, 1000) DT, LX, LY
-   WRITE (1, *)
-
-1007 FORMAT('#Grid points NX= ', I8, '  NY =', I8)
-1008 FORMAT('Interaction: N_ITER =', I8, '  N_STP = ', I5)
-1009 FORMAT('Space step DX=', F10.6, '  DY = ', F10.6)
-1000 FORMAT('Time step DT =', F10.6, '  LX = ', F12.6, '  LY =', F12.6)
-
-   THREADS_INIT = FFTW_INIT_THREADS()
-   IF (THREADS_INIT == 0) THEN
-      PRINT *, "Warning: FFTW thread initialization failed; falling back to 1 thread."
+   IRET = FFTW_INIT_THREADS()
+   IF (IRET == 0) THEN
+      WRITE (*, *) 'Warning: FFTW thread initialisation failed; using 1 thread.'
       FFTW_THREADS = 1
    END IF
-   CALL FFTW_PLAN_WITH_NTHREADS(FFTW_THREADS)
-   PLANFXY = FFTW_PLAN_DFT_2D(NY, NX, CPC(1, 1), CPC_F(1, 1), FFTW_FORWARD, FFTW_ESTIMATE + FFTW_UNALIGNED)
-   PLANBXY = FFTW_PLAN_DFT_2D(NY, NX, CPC_F(1, 1), CPC(1, 1), FFTW_BACKWARD, FFTW_ESTIMATE + FFTW_UNALIGNED)
-!$ CALL OMP_SET_NUM_THREADS(OPENMP_THREADS)
+   CALL FFTW_PLAN_WITH_NTHREADS(INT(FFTW_THREADS, C_INT))
+   PLANFXY = FFTW_PLAN_DFT_2D(INT(NY, C_INT), INT(NX, C_INT), CPC, CPC_F, FFTW_FORWARD, &
+                              IOR(FFTW_ESTIMATE, FFTW_UNALIGNED))
+   PLANBXY = FFTW_PLAN_DFT_2D(INT(NY, C_INT), INT(NX, C_INT), CPC_F, CPC, FFTW_BACKWARD, &
+                              IOR(FFTW_ESTIMATE, FFTW_UNALIGNED))
 
-   !$OMP PARALLEL
-   !$OMP SINGLE
-!$ WRITE (*, *) 'MAXIMUM_THREAD_NUMBER_SET = ', OMP_get_num_threads()
-   !$OMP END SINGLE
-   !$OMP END PARALLEL
-
-   CALL INITIALIZE(CPC, CPX)
+   CALL INITIALIZE()
    CALL SETUP_ABSORB()
+   CALL DISORDER()
+   CALL FINC_PUMP()
+   CALL SETUP_PROPAGATORS()
 
-   OPEN (10, FILE='ramp/ramp_ini_c.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CPC2 = ABS(CPC(:, :))**2
-   CALL WRITE_DENSITY(10, CPC2)
-   CLOSE (10)
+   CALL WRITE_ASCII('trap.txt', ABS(FINC)**2)
+   CALL WRITE_ASCII('disorder.txt', W)
+   BLOCK
+      INTEGER :: UW
+      OPEN (NEWUNIT=UW, FILE='disorder.bin', ACCESS='STREAM', FORM='UNFORMATTED', &
+            STATUS='REPLACE', ACTION='WRITE')
+      WRITE (UW) W
+      CLOSE (UW)
+   END BLOCK
 
-   CALL TRAP(W)
-   CALL FINC_PUMP(X, Y, FINC)
-   OPEN (101, FILE='trap.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CALL WRITE_DENSITY(101, ABS(FINC)**2)
-   CLOSE (101)
-   OPEN (102, FILE='disorder.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CALL WRITE_DENSITY(102, W)
-   CLOSE (102)
-   CALL NORMC(CPC, NORM)
-   CALL RAD(CPC, RMS)
-   WRITE (2, 2001)
-   WRITE (2, 2002)
-   WRITE (2, 2001)
-2001 FORMAT(19X, '-----------------------------------------------------------')
-2002 FORMAT(20X, 'Mu', 11X, 'Ener', 9X, '<r>', 9X, '|Psi(0)|^2')
+   OPEN (NEWUNIT=ULOG, FILE='run_log.txt', STATUS='REPLACE', ACTION='WRITE')
+   WRITE (ULOG, '(A,2I8)') 'NX, NY        = ', NX, NY
+   WRITE (ULOG, '(A,2F12.6)') 'DX, DY        = ', DX, DY
+   WRITE (ULOG, '(A,2F12.4)') 'LX, LY        = ', LX, LY
+   WRITE (ULOG, '(A,ES12.4,I12)') 'DT, N_ITER    = ', DT, N_ITER
+   WRITE (ULOG, '(A,2I8)') 'OMP, FFTW thr = ', OPENMP_THREADS, FFTW_THREADS
+   WRITE (ULOG, '(A,4F10.5)') 'DEL_C,X GAM_C,X = ', DEL_C, DEL_X, GAM_C, GAM_X
+   WRITE (ULOG, '(A,3ES12.4)') 'FINC0, KP, W0 = ', FINC0, KP, W0
+   FLUSH (ULOG)
 
-   T = 0.0D0
-   TI = 0.0D0
+   OPEN (NEWUNIT=UTS, FILE='dyn/timeseries.txt', STATUS='REPLACE', ACTION='WRITE')
+   WRITE (UTS, '(A)') '#   t        N_C               N_X               |psiC(0)|^2       |psiX(0)|^2'
+
+   TI = 0.0_DP
    NO_SNAP = 0
-   DT2 = DT/2.0D0
+   CALL WRITE_SNAPSHOT(0)
+   CALL WRITE_TIMESERIES(UTS, TI)
 
-   OPEN (20, FILE='dyn/re2d-dyn-000.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CALL WRITE_DENSITY(20, CPC2)
-   CLOSE (20)
-
-   !Time evolution: second-order split step  (local half step | kinetic full step | local half step)
    DO II = 1, N_ITER
       IF (SWITCH_PUMP == 1) THEN
-         RAMP = 1.0D0 - EXP(-(TI + DT2)/T_RAMP)
+         RAMP = 1.0_DP - EXP(-(TI + 0.5_DP*DT)/T_RAMP)
       ELSE
-         RAMP = 1.0D0
+         RAMP = 1.0_DP
       END IF
-      CALL EODE(CPC, CPX, FINC, W, DT2, RAMP)
-      CALL KE(CPC, DT)
-      CALL EODE(CPC, CPX, FINC, W, DT2, RAMP)
-      TI = TI + DT
+      CALL STEP_D(RAMP)
+      CALL STEP_R()
+      CALL STEP_K()
+      CALL STEP_R()
+      CALL STEP_D(RAMP)
+      TI = REAL(II, DP)*DT
+      IF (MOD(II, TS_STRIDE) == 0) CALL WRITE_TIMESERIES(UTS, TI)
       IF (MOD(II, SNAP_STRIDE) == 0) THEN
          NO_SNAP = NO_SNAP + 1
-         WRITE (ITERNAME, '(A,I3.3,A)') 'dyn/re2d-dyn-', NO_SNAP, '.txt'
-         WRITE (ITERPHASE, '(A,I3.3,A)') 'phase/re2d-phase-', NO_SNAP, '.txt'
-         OPEN (100, FILE=ITERNAME)
-         OPEN (111, FILE=ITERPHASE)
-         CPC2 = CPC%RE*CPC%RE + CPC%IM*CPC%IM
-         CALL WRITE_DENSITY(100, CPC2)
-         CALL WAVE_FUNCTION(111, CPC)
-         CLOSE (100)
-         CLOSE (111)
+         CALL WRITE_SNAPSHOT(NO_SNAP)
       END IF
    END DO
+   CLOSE (UTS)
 
-   OPEN (40, FILE='ramp/re2d-dyn-fin.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CPC2 = CPC%RE*CPC%RE + CPC%IM*CPC%IM
-   CALL WRITE_DENSITY(40, CPC2)
-   CLOSE (40)
-   OPEN (41, FILE='final/psiC_re.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CALL WRITE_DENSITY(41, CPC%RE)
-   CLOSE (41)
-   OPEN (42, FILE='final/psiC_im.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CALL WRITE_DENSITY(42, CPC%IM)
-   CLOSE (42)
-   OPEN (43, FILE='final/psiX_re.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CALL WRITE_DENSITY(43, CPX%RE)
-   CLOSE (43)
-   OPEN (44, FILE='final/psiX_im.txt', STATUS='UNKNOWN', FORM='FORMATTED', ACTION='WRITE')
-   CALL WRITE_DENSITY(44, CPX%IM)
-   CLOSE (44)
+   CALL WRITE_ASCII('final/psiC_re.txt', REAL(CPC, KIND=DP))
+   CALL WRITE_ASCII('final/psiC_im.txt', AIMAG(CPC))
+   CALL WRITE_ASCII('final/psiX_re.txt', REAL(CPX, KIND=DP))
+   CALL WRITE_ASCII('final/psiX_im.txt', AIMAG(CPX))
+   CALL WRITE_BINARY('final/psiC.bin', CPC)
+   CALL WRITE_BINARY('final/psiX.bin', CPX)
 
    CALL FFTW_DESTROY_PLAN(PLANFXY)
    CALL FFTW_DESTROY_PLAN(PLANBXY)
    CALL FFTW_CLEANUP_THREADS()
    CALL FREE_VARIABLES()
-   IF (ALLOCATED(CPC2)) DEALLOCATE (CPC2)
-!$ FINISH = OMP_GET_WTIME()
-   CALL SYSTEM_CLOCK(STOP_CLOCK, CLOCK_RATE, CLOCK_MAX)
-   CALL CPU_TIME(T2)
-   END_D = DBLE(STOP_CLOCK)
-   START_D = DBLE(START_CLOCK)
-   IF (END_D < START_D) END_D = END_D + DBLE(CLOCK_MAX)
-   WRITE (1, 2001)
-   WRITE (2, 2001)
-   WRITE (1, *)
-   WRITE (1, '(A,I7, A)') '  Clock Time: ', INT((END_D - START_D)/DBLE(CLOCK_RATE)), ' seconds'
-   WRITE (1, '(A,I7, A)') '    CPU Time: ', INT(T2 - T1), ' seconds'
-   CLOSE (1)
-   CLOSE (2)
+   CALL SYSTEM_CLOCK(C1)
+   WRITE (ULOG, '(A,F12.2,A)') 'Wall time: ', REAL(C1 - C0, DP)/REAL(CRATE, DP), ' s'
+   CLOSE (ULOG)
 END PROGRAM ODGPE2D
-
-SUBROUTINE ALLOCATE_VARIABLES()
-   USE COMM_DATA, ONLY: NX, NY
-   USE ODGPE_DATA, ONLY: CPC, CPX, CPC_F, CPX_F, X, X2, Y, Y2, KX, KX2, KY, KY2, P, P2, &
-                         DP2, DPXX, DPCX, DPXY, DPCY, PUMP, W, CP_TMP, CPF_TMP, FINC, FINC_R, GAMC
-   IMPLICIT NONE
-   ALLOCATE (X(1:NX))
-   ALLOCATE (X2(1:NX))
-   ALLOCATE (Y(1:NY))
-   ALLOCATE (Y2(1:NY))
-   ALLOCATE (KX(1:NX))
-   ALLOCATE (KX2(1:NX))
-   ALLOCATE (KY(1:NY))
-   ALLOCATE (KY2(1:NY))
-   ALLOCATE (CPC(1:NX, 1:NY))
-   ALLOCATE (CPX(1:NX, 1:NY))
-   ALLOCATE (CPC_F(1:NX, 1:NY))
-   ALLOCATE (CPX_F(1:NX, 1:NY))
-   ALLOCATE (W(1:NX, 1:NY))
-   ALLOCATE (FINC(1:NX, 1:NY))
-   ALLOCATE (FINC_R(1:NX, 1:NY))
-   ALLOCATE (P(1:NX, 1:NY))
-   ALLOCATE (P2(1:NX, 1:NY))
-   ALLOCATE (DP2(1:NX, 1:NY))
-   ALLOCATE (DPXX(1:NX, 1:NY))
-   ALLOCATE (DPCX(1:NX, 1:NY))
-   ALLOCATE (DPXY(1:NX, 1:NY))
-   ALLOCATE (DPCY(1:NX, 1:NY))
-   ALLOCATE (PUMP(1:NX, 1:NY))
-   ALLOCATE (CP_TMP(1:NX, 1:NY))
-   ALLOCATE (CPF_TMP(1:NX, 1:NY))
-   ALLOCATE (GAMC(1:NX, 1:NY))
-END SUBROUTINE ALLOCATE_VARIABLES
-
-SUBROUTINE FREE_VARIABLES()
-   USE ODGPE_DATA, ONLY: CPC, CPX, CPC_F, CPX_F, X, X2, Y, Y2, KX, KX2, KY, KY2, &
-                         DPXX, DPCX, DPXY, DPCY, W, CP_TMP, CPF_TMP, GAMC
-   IMPLICIT NONE
-   IF (ALLOCATED(X)) DEALLOCATE (X)
-   IF (ALLOCATED(X2)) DEALLOCATE (X2)
-   IF (ALLOCATED(Y)) DEALLOCATE (Y)
-   IF (ALLOCATED(Y2)) DEALLOCATE (Y2)
-   IF (ALLOCATED(KX)) DEALLOCATE (KX)
-   IF (ALLOCATED(KX2)) DEALLOCATE (KX2)
-   IF (ALLOCATED(KY)) DEALLOCATE (KY)
-   IF (ALLOCATED(KY2)) DEALLOCATE (KY2)
-   IF (ALLOCATED(CPC)) DEALLOCATE (CPC)
-   IF (ALLOCATED(CPX)) DEALLOCATE (CPX)
-   IF (ALLOCATED(CP_TMP)) DEALLOCATE (CP_TMP)
-   IF (ALLOCATED(CPF_TMP)) DEALLOCATE (CPF_TMP)
-   IF (ALLOCATED(W)) DEALLOCATE (W)
-   IF (ALLOCATED(DPXX)) DEALLOCATE (DPXX)
-   IF (ALLOCATED(DPCX)) DEALLOCATE (DPCX)
-   IF (ALLOCATED(DPXY)) DEALLOCATE (DPXY)
-   IF (ALLOCATED(DPCY)) DEALLOCATE (DPCY)
-   IF (ALLOCATED(CPC_F)) DEALLOCATE (CPC_F)
-   IF (ALLOCATED(CPX_F)) DEALLOCATE (CPX_F)
-   IF (ALLOCATED(GAMC)) DEALLOCATE (GAMC)
-END SUBROUTINE FREE_VARIABLES
-
-SUBROUTINE INITIALIZE(CPC, CPX)
-   USE COMM_DATA
-   USE ODGPE_DATA, ONLY: X, X2, Y, Y2, KX, KY, KX2, KY2
-   USE OMP_LIB
-   IMPLICIT NONE
-
-   COMPLEX(8), DIMENSION(:, :), INTENT(INOUT):: CPC
-   COMPLEX(8), DIMENSION(:, :), INTENT(INOUT):: CPX
-
-   INTEGER :: I, J
-
-   !$OMP PARALLEL SECTIONS
-
-   !$OMP SECTION
-   DO I = 1, NX2
-      KX(I) = (I - 1)*TWO_PI/LX
-      KX(NX2 + I) = -(NX2 - I + 1)*TWO_PI/LX
-      KX2(I) = KX(I)*KX(I)
-      KX2(NX2 + I) = KX(NX2 + I)*KX(NX2 + I)
-   END DO
-
-   !$OMP SECTION
-   DO I = 1, NY2
-      KY(I) = (I - 1)*TWO_PI/LY
-      KY(NY2 + I) = -(NY2 - I + 1)*TWO_PI/LY
-      KY2(I) = KY(I)*KY(I)
-      KY2(NY2 + I) = KY(NY2 + I)*KY(NY2 + I)
-   END DO
-
-   !$OMP SECTION
-   DO I = 1, NX
-      X(I) = (-1.0D0 + 2.0D0*(I - 1)/NX)*LX/2.0D0
-      X2(I) = X(I)*X(I)
-   END DO
-
-   !$OMP SECTION
-   DO I = 1, NY
-      Y(I) = (-1.0D0 + 2.0D0*(I - 1)/NY)*LY/2.0D0
-      Y2(I) = Y(I)*Y(I)
-   END DO
-   !$OMP END PARALLEL SECTIONS
-
-   DO J = 1, NY
-      DO I = 1, NX
-         CPC(I, J) = 0.0D0
-         CPX(I, J) = 0.0D0
-      END DO
-   END DO
-END SUBROUTINE INITIALIZE
-
-SUBROUTINE TRAP(W)
-   USE COMM_DATA, ONLY: PI, NX, NY
-   USE ODGPE_DATA, ONLY: KX, KY, CP_TMP, CPF_TMP, SIGMA_W, W0, SEED
-   USE OMP_LIB
-   IMPLICIT NONE
-   INTERFACE
-      SUBROUTINE FFT(CP, CP_F)
-         USE ODGPE_DATA, ONLY: NX, NY
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP
-         COMPLEX(8), DIMENSION(:, :), INTENT(OUT), TARGET, CONTIGUOUS :: CP_F
-      END SUBROUTINE FFT
-
-      SUBROUTINE BFT(CP_F, CP)
-         USE ODGPE_DATA, ONLY: NX, NY
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP_F
-         COMPLEX(8), DIMENSION(:, :), INTENT(OUT), TARGET, CONTIGUOUS :: CP
-      END SUBROUTINE BFT
-
-   END INTERFACE
-   REAL(8), DIMENSION(:, :), INTENT(INOUT) :: W
-   INTEGER :: I, J, NSEED
-   INTEGER, ALLOCATABLE :: SEEDARR(:)
-   REAL(8) :: U1, U2, Z, K2
-   REAL(8) :: SUM_W, SUM_SQ, W_MEAN, W_STD
-   IF (SEED > 0) THEN
-      CALL RANDOM_SEED(SIZE=NSEED)
-      ALLOCATE (SEEDARR(NSEED))
-      DO I = 1, NSEED
-         SEEDARR(I) = SEED + 37*(I - 1)
-      END DO
-      CALL RANDOM_SEED(PUT=SEEDARR)
-      DEALLOCATE (SEEDARR)
-   ELSE
-      CALL RANDOM_SEED()
-   END IF
-
-   DO J = 1, NY
-      DO I = 1, NX
-         CALL RANDOM_NUMBER(U1)
-         CALL RANDOM_NUMBER(U2)
-         !White Gaussian noise with Box-Muller transform N(0,1)
-         Z = SQRT(-2.0D0*LOG(MAX(U1, TINY(1.0D0))))*COS(2.0D0*PI*U2)
-         CP_TMP(I, J) = DCMPLX(Z, 0.0D0)
-      END DO
-   END DO
-
-   CALL FFT(CP_TMP, CPF_TMP)
-
-   !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I,J,K2) SHARED(CPF_TMP,KX,KY,NX,NY)
-   DO J = 1, NY
-      DO I = 1, NX
-         K2 = KX(I)**2 + KY(J)**2
-         CPF_TMP(I, J) = CPF_TMP(I, J)*EXP(-0.5D0*SIGMA_W**2*K2)
-      END DO
-   END DO
-   !$OMP END PARALLEL DO
-
-   CALL BFT(CPF_TMP, CP_TMP)
-
-   !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I, J) SHARED(W, CP_TMP, NX, NY)
-   DO J = 1, NY
-      DO I = 1, NX
-         W(I, J) = REAL(CP_TMP(I, J), KIND=8)
-      END DO
-   END DO
-   !$OMP END PARALLEL DO
-
-   SUM_W = 0.0D0
-   !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I, J) REDUCTION(+:SUM_W) SHARED(W, NX, NY)
-   DO J = 1, NY
-      DO I = 1, NX
-         SUM_W = SUM_W + W(I, J)
-      END DO
-   END DO
-   !$OMP END PARALLEL DO
-
-   W_MEAN = SUM_W/REAL(NX*NY, 8)
-   SUM_SQ = 0.0D0
-   !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I, J) REDUCTION(+:SUM_SQ) SHARED(W, W_MEAN, NX, NY)
-   DO J = 1, NY
-      DO I = 1, NX
-         W(I, J) = W(I, J) - W_MEAN
-         SUM_SQ = SUM_SQ + W(I, J)**2
-      END DO
-   END DO
-   !$OMP END PARALLEL DO
-   W_STD = SQRT(SUM_SQ/REAL(NX*NY, 8))
-   IF (W_STD > 0.0D0) THEN
-      !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I, J) SHARED(W, W_STD, NX, NY)
-      DO J = 1, NY
-         DO I = 1, NX
-            W(I, J) = W(I, J)*(W0/W_STD)
-         END DO
-      END DO
-      !$OMP END PARALLEL DO
-   END IF
-END SUBROUTINE TRAP
-
-SUBROUTINE KE(CPC, DT)
-   USE COMM_DATA, ONLY: CI, NX, NY, OPENMP_THREADS
-   USE ODGPE_DATA, ONLY: KX2, KY2, CPC_F
-   IMPLICIT NONE
-   INTERFACE
-      SUBROUTINE FFT(CP, CP_F)
-         USE ODGPE_DATA, ONLY: NX, NY
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP
-         COMPLEX(8), DIMENSION(:, :), INTENT(OUT), TARGET, CONTIGUOUS :: CP_F
-      END SUBROUTINE FFT
-
-      SUBROUTINE BFT(CP_F, CP)
-         USE ODGPE_DATA, ONLY: NX, NY
-         IMPLICIT NONE
-         COMPLEX(8), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS :: CP_F
-         COMPLEX(8), DIMENSION(:, :), INTENT(OUT), TARGET, CONTIGUOUS :: CP
-      END SUBROUTINE BFT
-
-   END INTERFACE
-   COMPLEX(8), DIMENSION(:, :), INTENT(INOUT) :: CPC
-   REAL(8), INTENT(IN) :: DT
-   REAL(8) :: K2
-   INTEGER :: I, J
-
-   CALL FFT(CPC, CPC_F)
-   !$OMP PARALLEL DO COLLAPSE(2) NUM_THREADS(OPENMP_THREADS) PRIVATE(I,J,K2)
-   DO J = 1, NY
-      DO I = 1, NX
-         K2 = KX2(I) + KY2(J)
-         CPC_F(I, J) = CPC_F(I, J)*EXP(-CI*DT*K2)
-      END DO
-   END DO
-   !$OMP END PARALLEL DO
-
-   CALL BFT(CPC_F, CPC)
-END SUBROUTINE KE
-
-SUBROUTINE EODE(CPC, CPX, FINC, W, DT, RAMP)
-   USE COMM_DATA, ONLY: NX, NY, CI
-   USE ODGPE_DATA, ONLY: DEL_C, DEL_X, GAM_C, GAM_X, GAMC
-   IMPLICIT NONE
-   COMPLEX(8), DIMENSION(:, :), INTENT(INOUT) :: CPC, CPX, FINC
-   REAL(8), DIMENSION(:, :), INTENT(INOUT) :: W
-   REAL(8), INTENT(IN) :: DT, RAMP
-   COMPLEX(8) :: TMPC, TMPX
-   REAL(8) :: CC, SS
-   INTEGER :: I, J
-   CC = COS(2.0D0*DT)
-   SS = SIN(2.0D0*DT)
-
-   !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I,J,TMPC,TMPX) &
-   !$OMP& SHARED(CPC,CPX,FINC,W,DEL_C,DEL_X,GAM_C,GAM_X,GAMC,DT,NX,NY)
-   DO J = 1, NY
-      DO I = 1, NX
-         TMPC = (CPC(I, J) + SQRT(0.5D0*GAMC(I, J))*FINC(I, J)*RAMP*DT)*EXP(-DT*(0.5D0*GAMC(I, J) + CI*DEL_C))
-         TMPX = CPX(I, J)*EXP(-0.5D0*DT*GAM_X)
-         TMPX = TMPX*EXP(-CI*DT*(DEL_X + ABS(TMPX)**2))
-         CPC(I, J) = (CC*TMPC - CI*SS*TMPX)*EXP(-CI*W(I, J)*DT)
-         CPX(I, J) = CC*TMPX - CI*SS*TMPC
-      END DO
-   END DO
-END SUBROUTINE EODE
-
-!  F_inc(r) = F0 [ P(x+d,y) e^{+i kp x} + P(x-d,y) e^{-i kp x} ]
-!  P(x,y)   = exp(-x^2/2sx^2 - y^2/2sy^2) - exp(-|x|^3/2sc^3 - y^2/2sy^2)
-SUBROUTINE FINC_PUMP(X, Y, FINC)
-   USE COMM_DATA, ONLY: CI, NX, NY
-   USE ODGPE_DATA, ONLY: SIGMA_X, SIGMA_Y, SIGMA_C, FINC0, KP, D_SHIFT
-   IMPLICIT NONE
-   REAL(8), DIMENSION(:), INTENT(IN) :: X, Y
-   COMPLEX(8), DIMENSION(:, :), INTENT(INOUT) :: FINC
-   INTEGER :: I, J
-   REAL(8) :: XP, XM, PMAX
-   COMPLEX(8) :: FLOC
-   FINC = (0.0D0, 0.0D0)
-   DO J = 1, NY
-      DO I = 1, NX
-         XP = X(I) + D_SHIFT
-         XM = X(I) - D_SHIFT
-         FLOC = (0.0D0, 0.0D0)
-         IF (XP < 0.0D0) FLOC = FLOC + PUMP(XP, Y(J))*EXP(CI*KP*X(I))   ! left beam, goes +x
-         IF (XM >= 0.0D0) FLOC = FLOC + PUMP(XM, Y(J))*EXP(-CI*KP*X(I))   ! right beam, goes -x
-         FINC(I, J) = FLOC
-      END DO
-   END DO
-   PMAX = MAXVAL(ABS(FINC))
-   IF (PMAX > 0.0D0) FINC = (FINC/PMAX)*FINC0
-CONTAINS
-   FUNCTION PUMP(XX, YY) RESULT(P)
-      REAL(8) :: P, XX, YY
-      P = EXP(-0.5D0*XX**2/SIGMA_X**2 - 0.5D0*YY**2/SIGMA_Y**2) &
-          - EXP(-0.5D0*ABS(XX)**3/SIGMA_C**2 - 0.5D0*YY**2/SIGMA_Y**2)
-   END FUNCTION PUMP
-
-END SUBROUTINE FINC_PUMP
-
-SUBROUTINE SETUP_ABSORB()
-   USE COMM_DATA, ONLY: NX, NY
-   USE ODGPE_DATA, ONLY: X, Y, GAM_C, GAMC, ABSORB_BORDER, SUPER_POW
-   IMPLICIT NONE
-   INTEGER :: I, J
-   REAL(8) :: S, MEANV
-
-   GAMC = GAM_C
-   IF (ABSORB_BORDER /= 1) RETURN
-
-   ! mean of X^p + Y^p over the grid
-   S = 0.0D0
-   DO J = 1, NY
-      DO I = 1, NX
-         S = S + X(I)**SUPER_POW + Y(J)**SUPER_POW
-      END DO
-   END DO
-   MEANV = S/REAL(NX*NY, 8)
-
-   DO J = 1, NY
-      DO I = 1, NX
-         GAMC(I, J) = GAM_C*EXP((X(I)**SUPER_POW + Y(J)**SUPER_POW)/MEANV)
-      END DO
-   END DO
-END SUBROUTINE SETUP_ABSORB
-
-SUBROUTINE NORMC(CP, NORM)
-   USE COMM_DATA, ONLY: NX, NY, DX, DY
-   IMPLICIT NONE
-   COMPLEX(8), DIMENSION(:, :), INTENT(IN) :: CP
-   REAL(8), INTENT(OUT) :: NORM
-   NORM = SUM(ABS(CP(1:NX, 1:NY))**2)*DX*DY
-END SUBROUTINE NORMC
-
-SUBROUTINE RAD(CP, RMS)
-   USE COMM_DATA, ONLY: NX, NY, DX, DY
-   USE ODGPE_DATA, ONLY: X2, Y2
-   IMPLICIT NONE
-   COMPLEX(8), DIMENSION(:, :), INTENT(IN) :: CP
-   REAL(8), INTENT(OUT) :: RMS
-   INTEGER :: I, J
-   REAL(8) :: S
-   S = 0.0D0
-   DO J = 1, NY
-      DO I = 1, NX
-         S = S + (X2(I) + Y2(J))*ABS(CP(I, J))**2
-      END DO
-   END DO
-   RMS = SQRT(S*DX*DY)
-END SUBROUTINE RAD
-
-SUBROUTINE FFT(CP, CP_F)
-   USE FFTW3, ONLY: FFTW_EXECUTE_DFT
-   USE FFTW_DATA, ONLY: PLANFXY
-   USE, INTRINSIC :: ISO_C_BINDING
-
-   IMPLICIT NONE
-   COMPLEX(8), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS:: CP
-   COMPLEX(8), DIMENSION(:, :), INTENT(OUT), TARGET, CONTIGUOUS:: CP_F
-
-   CALL FFTW_EXECUTE_DFT(PLANFXY, CP, CP_F)
-
-END SUBROUTINE FFT
-
-SUBROUTINE BFT(CP_F, CP)
-   USE COMM_DATA, ONLY: NX, NY
-   USE FFTW3, ONLY: FFTW_EXECUTE_DFT
-   USE FFTW_DATA, ONLY: PLANBXY
-   USE, INTRINSIC :: ISO_C_BINDING
-   IMPLICIT NONE
-   COMPLEX(8), DIMENSION(:, :), INTENT(INOUT), TARGET, CONTIGUOUS ::CP_F
-   COMPLEX(8), DIMENSION(:, :), INTENT(OUT), TARGET, CONTIGUOUS::CP
-   INTEGER :: I, J
-   CALL FFTW_EXECUTE_DFT(PLANBXY, CP_F, CP)
-   !$OMP PARALLEL DO COLLAPSE(2) PRIVATE(I,J)
-   DO J = 1, NY
-      DO I = 1, NX
-         CP(I, J) = CP(I, J)/REAL(NX*NY, 8)
-      END DO
-   END DO
-   !$OMP END PARALLEL DO
-END SUBROUTINE BFT
-
-SUBROUTINE WRITE_DENSITY(FUNIT, U2)
-   USE COMM_DATA, ONLY: NX, NY
-   IMPLICIT NONE
-   INTEGER, INTENT(IN) :: FUNIT
-   REAL(8), DIMENSION(:, :), INTENT(IN) :: U2
-   INTEGER :: I, J
-   !
-   DO I = 1, NX
-      DO J = 1, NY
-         WRITE (FUNIT, 999, ADVANCE='NO') U2(I, J)
-      END DO
-      WRITE (FUNIT, *)
-   END DO
-999 FORMAT(ES17.8E3)
-END SUBROUTINE WRITE_DENSITY
-
-SUBROUTINE WAVE_FUNCTION(FUNIT, U)
-   USE COMM_DATA, ONLY: NX, NY
-   IMPLICIT NONE
-   INTEGER, INTENT(IN) :: FUNIT
-   COMPLEX(8), DIMENSION(:, :), INTENT(IN) :: U
-   INTEGER :: I, J
-   !
-   DO I = 1, NX
-      DO J = 1, NY
-         WRITE (FUNIT, 998, ADVANCE='NO') ATAN2(AIMAG(U(I, J)), REAL(U(I, J)))
-      END DO
-      WRITE (FUNIT, *)
-   END DO
-998 FORMAT(ES17.8E3)
-END SUBROUTINE WAVE_FUNCTION
-
