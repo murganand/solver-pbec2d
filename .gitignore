@@ -12,3 +12,4 @@ trap.txt
 disorder.txt
 *.bin
 __pycache__/
+fft2d_gpu

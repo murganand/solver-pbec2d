@@ -13,6 +13,22 @@ Fortran 2008 + OpenMP + FFTW3 interface (Intel MKL or system FFTW).
     make compiler=fftw      # gfortran + system FFTW3 (apt install gfortran libfftw3-dev)
     make debug=1 ...        # debug build
 
+GPU version (CUDA C, double precision; needs `nvcc`, build it on the machine with the GPU):
+
+    make gpu compiler=gnu   # or intel / fftw, as above; gives ./fft2d_gpu
+
+`fft2d_gpu` reads the same `config.txt` and writes the same files as `fft2d`. Source layout:
+
+| File | Content |
+| --- | --- |
+| `src/odgpe_modules.f90` | parameters, setup, CPU time stepping, output (shared) |
+| `src/re_img_odgpe_2d.f90` | CPU main program |
+| `src/re_img_odgpe_2d_gpu.f90` | GPU main program (Fortran 2008) |
+| `src/pbec2d_cuda.cu` | CUDA C time stepping |
+| `src/pbec2d_cuda_interface.f90` | Fortran interfaces to the CUDA C routines |
+
+`python3 compare_runs.py RUN1 RUN2` compares the final fields and time series of two runs.
+
 ## Run
 
 Put `config.txt` in the run directory and run `./fft2d` there. Outputs:
