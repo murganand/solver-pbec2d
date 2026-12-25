@@ -75,6 +75,18 @@ At dt = 0.00125 the two codes agree to 1.3e-4, which is the original code's own 
 In this test the new code at dt = 0.01 is already more accurate than the original at
 dt = 0.00125. Check this at production size before increasing DT.
 
+### GPU version
+
+Test (2026-12-26, Fig. 2c: 512 x 512, dt = 0.0025, F_inc = 1.2, t = 2000, on the server rtxpro):
+
+| Version | Time per step | Whole run |
+| --- | --- | --- |
+| CPU, gfortran + MKL, 32 pinned threads (EPYC 9334) | 1.12 ms | 896 s |
+| GPU, CUDA C (RTX PRO 5000 Blackwell) | 0.23 ms | 183 s |
+
+Relative difference between the two in psi_C: 1.5e-12 at t = 50, 1.5e-9 at t = 1000, 1.5e-7 at
+t = 2000 (growing round-off). The time series of N_C and N_X agree to about 1e-10.
+
 ## Known limitations
 
 - sigma_W = 0.36 is smaller than dx = 0.5, so the grid truncates the disorder spectrum.
